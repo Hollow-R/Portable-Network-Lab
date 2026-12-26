@@ -13,6 +13,7 @@ import {
 } from 'lucide-react'
 
 import { Dashboard } from './pages/Dashboard'
+import { NetworkDiscovery } from './pages/NetworkDiscovery'
 
 type PageId =
   | 'dashboard'
@@ -101,6 +102,8 @@ export default function App() {
         <div className="mx-auto max-w-6xl px-5 py-8 md:px-9 md:py-10">
           {activePage === 'dashboard' ? (
             <Dashboard />
+          ) : activePage === 'discovery' ? (
+            <NetworkDiscovery />
           ) : (
             <section className="max-w-xl">
               <p className="mb-2 text-xs font-semibold uppercase tracking-[0.18em] text-accent">
