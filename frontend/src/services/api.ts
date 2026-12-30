@@ -1,3 +1,7 @@
+import {
+  API_BASE_URL,
+  API_REQUEST_TIMEOUT_MS,
+} from '../config'
 import type {
   HealthResponse,
   NetworkInterfacesResponse,
@@ -6,116 +10,250 @@ import type {
   NetworkTargetsResponse,
   ScanCapabilities,
 } from '../types/api'
+import {
+  isHealthResponse,
+  isNetworkInterfacesResponse,
+  isNetworkScanResponse,
+  isNetworkTargetsResponse,
+  isScanCapabilities,
+} from './apiValidation'
 
-const API_BASE_URL = import.meta.env.VITE_API_BASE_URL ?? ''
+export class ApiHttpError extends Error {
+  constructor(
+    message: string,
+    readonly status: number,
+  ) {
+    super(message)
+    this.name = 'ApiHttpError'
+  }
+}
 
-async function throwApiError(
-  response: Response,
-  operation: string,
-): Promise<never> {
-  let detail: string | undefined
+export class ApiNetworkError extends Error {
+  constructor(operation: string, options?: ErrorOptions) {
+    super(`Could not reach the backend while ${operation}.`, options)
+    this.name = 'ApiNetworkError'
+  }
+}
+
+export class ApiTimeoutError extends Error {
+  constructor(operation: string) {
+    super(`The backend request timed out while ${operation}.`)
+    this.name = 'ApiTimeoutError'
+  }
+}
+
+export class ApiResponseError extends Error {
+  constructor(operation: string) {
+    super(`The backend returned an invalid response while ${operation}.`)
+    this.name = 'ApiResponseError'
+  }
+}
+
+export function isAbortError(error: unknown): error is Error {
+  return error instanceof Error && error.name === 'AbortError'
+}
+
+interface RequestOptions {
+  signal?: AbortSignal
+  method?: 'GET' | 'POST'
+  headers?: HeadersInit
+  body?: string
+}
+
+type ResponseGuard<T> = (value: unknown) => value is T
+
+function extractErrorDetail(body: string): string | undefined {
+  if (body === '') {
+    return undefined
+  }
+
+  let parsed: unknown
   try {
-    const body: unknown = await response.json()
-    if (
-      body !== null &&
-      typeof body === 'object' &&
-      'detail' in body &&
-      typeof body.detail === 'string'
-    ) {
-      detail = body.detail
-    }
+    parsed = JSON.parse(body)
   } catch (error) {
-    if (!(error instanceof SyntaxError)) {
-      throw error
+    if (error instanceof SyntaxError) {
+      return undefined
     }
+    throw error
   }
 
-  throw new Error(detail ?? `${operation} (${response.status})`)
-}
-
-export async function getHealth(): Promise<HealthResponse> {
-  const response = await fetch(`${API_BASE_URL}/api/health`)
-
-  if (!response.ok) {
-    await throwApiError(response, 'API health check failed')
+  if (
+    parsed !== null &&
+    typeof parsed === 'object' &&
+    !Array.isArray(parsed) &&
+    'detail' in parsed &&
+    typeof parsed.detail === 'string'
+  ) {
+    return parsed.detail
   }
-
-  return (await response.json()) as HealthResponse
+  return undefined
 }
 
-export async function getNetworkInterfaces(): Promise<NetworkInterfacesResponse> {
-  const response = await fetch(`${API_BASE_URL}/api/network/interfaces`)
-
-  if (!response.ok) {
-    await throwApiError(response, 'Network interface request failed')
+function requestFailure(
+  error: unknown,
+  operation: string,
+  callerSignal: AbortSignal | undefined,
+  didTimeout: boolean,
+): Error {
+  if (callerSignal?.aborted && error instanceof Error) {
+    return error
   }
-
-  return (await response.json()) as NetworkInterfacesResponse
-}
-
-export async function getNetworkTargets(): Promise<NetworkTargetsResponse> {
-  const response = await fetch(`${API_BASE_URL}/api/network/discovery/targets`)
-
-  if (!response.ok) {
-    await throwApiError(response, 'Network target request failed')
+  if (didTimeout) {
+    return new ApiTimeoutError(operation)
   }
-
-  return (await response.json()) as NetworkTargetsResponse
-}
-
-export async function getScanCapabilities(): Promise<ScanCapabilities> {
-  const response = await fetch(
-    `${API_BASE_URL}/api/network/discovery/capabilities`,
-  )
-
-  if (!response.ok) {
-    await throwApiError(response, 'Scan capability request failed')
+  if (isAbortError(error)) {
+    return error
   }
-
-  return (await response.json()) as ScanCapabilities
-}
-
-export async function startNetworkScan(
-  request: NetworkScanRequest,
-): Promise<NetworkScanResponse> {
-  const response = await fetch(`${API_BASE_URL}/api/network/discovery/scans`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(request),
+  return new ApiNetworkError(operation, {
+    cause: error instanceof Error ? error : undefined,
   })
-
-  if (!response.ok) {
-    await throwApiError(response, 'Scan request failed')
-  }
-
-  return (await response.json()) as NetworkScanResponse
 }
 
-export async function getNetworkScan(
-  scanId: string,
-): Promise<NetworkScanResponse> {
-  const response = await fetch(
-    `${API_BASE_URL}/api/network/discovery/scans/${encodeURIComponent(scanId)}`,
-  )
+async function requestJson<T>(
+  path: string,
+  operation: string,
+  guard: ResponseGuard<T>,
+  options: RequestOptions = {},
+): Promise<T> {
+  const controller = new AbortController()
+  let timedOut = false
+  const timeoutId = globalThis.setTimeout(() => {
+    timedOut = true
+    controller.abort()
+  }, API_REQUEST_TIMEOUT_MS)
+  const abortFromCaller = () => controller.abort(options.signal?.reason)
 
-  if (!response.ok) {
-    await throwApiError(response, 'Scan status request failed')
+  if (options.signal?.aborted) {
+    abortFromCaller()
+  } else {
+    options.signal?.addEventListener('abort', abortFromCaller, { once: true })
   }
 
-  return (await response.json()) as NetworkScanResponse
+  try {
+    let response: Response
+    try {
+      response = await fetch(`${API_BASE_URL}${path}`, {
+        method: options.method ?? 'GET',
+        headers: options.headers,
+        body: options.body,
+        signal: controller.signal,
+      })
+    } catch (error) {
+      throw requestFailure(error, operation, options.signal, timedOut)
+    }
+
+    if (!response.ok) {
+      let body: string
+      try {
+        body = await response.text()
+      } catch (error) {
+        throw requestFailure(error, operation, options.signal, timedOut)
+      }
+      throw new ApiHttpError(
+        extractErrorDetail(body) ?? `${operation} (${response.status})`,
+        response.status,
+      )
+    }
+
+    let body: unknown
+    try {
+      body = await response.json()
+    } catch (error) {
+      if (error instanceof SyntaxError) {
+        throw new ApiResponseError(operation)
+      }
+      throw requestFailure(error, operation, options.signal, timedOut)
+    }
+
+    if (!guard(body)) {
+      throw new ApiResponseError(operation)
+    }
+    return body
+  } finally {
+    globalThis.clearTimeout(timeoutId)
+    options.signal?.removeEventListener('abort', abortFromCaller)
+  }
 }
 
-export async function cancelNetworkScan(
-  scanId: string,
-): Promise<NetworkScanResponse> {
-  const response = await fetch(
-    `${API_BASE_URL}/api/network/discovery/scans/${encodeURIComponent(scanId)}/cancel`,
-    { method: 'POST' },
+export function getHealth(signal?: AbortSignal): Promise<HealthResponse> {
+  return requestJson(
+    '/api/health',
+    'checking API health',
+    isHealthResponse,
+    { signal },
   )
+}
 
-  if (!response.ok) {
-    await throwApiError(response, 'Scan cancellation failed')
-  }
+export function getNetworkInterfaces(
+  signal?: AbortSignal,
+): Promise<NetworkInterfacesResponse> {
+  return requestJson(
+    '/api/network/interfaces',
+    'loading network interfaces',
+    isNetworkInterfacesResponse,
+    { signal },
+  )
+}
 
-  return (await response.json()) as NetworkScanResponse
+export function getNetworkTargets(
+  signal?: AbortSignal,
+): Promise<NetworkTargetsResponse> {
+  return requestJson(
+    '/api/network/discovery/targets',
+    'loading network targets',
+    isNetworkTargetsResponse,
+    { signal },
+  )
+}
+
+export function getScanCapabilities(
+  signal?: AbortSignal,
+): Promise<ScanCapabilities> {
+  return requestJson(
+    '/api/network/discovery/capabilities',
+    'checking scan capabilities',
+    isScanCapabilities,
+    { signal },
+  )
+}
+
+export function startNetworkScan(
+  request: NetworkScanRequest,
+  signal?: AbortSignal,
+): Promise<NetworkScanResponse> {
+  return requestJson(
+    '/api/network/discovery/scans',
+    'starting the scan',
+    isNetworkScanResponse,
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(request),
+      signal,
+    },
+  )
+}
+
+export function getNetworkScan(
+  scanId: string,
+  signal?: AbortSignal,
+): Promise<NetworkScanResponse> {
+  return requestJson(
+    `/api/network/discovery/scans/${encodeURIComponent(scanId)}`,
+    'checking scan status',
+    isNetworkScanResponse,
+    { signal },
+  )
+}
+
+export function cancelNetworkScan(
+  scanId: string,
+  signal?: AbortSignal,
+): Promise<NetworkScanResponse> {
+  return requestJson(
+    `/api/network/discovery/scans/${encodeURIComponent(scanId)}/cancel`,
+    'cancelling the scan',
+    isNetworkScanResponse,
+    { method: 'POST', signal },
+  )
 }

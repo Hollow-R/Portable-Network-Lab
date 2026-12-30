@@ -198,3 +198,40 @@ def test_network_interfaces_endpoint_returns_typed_response(
             }
         ]
     }
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "/api/network/interfaces",
+        "/api/network/discovery/targets",
+    ],
+)
+def test_interface_enumeration_failures_return_safe_service_errors(
+    monkeypatch: pytest.MonkeyPatch,
+    path: str,
+) -> None:
+    def fail_enumeration() -> dict[str, object]:
+        raise psutil.AccessDenied(pid=123)
+
+    monkeypatch.setattr(
+        discovery_service.psutil,
+        "net_if_addrs",
+        fail_enumeration,
+    )
+
+    async def request_endpoint() -> httpx.Response:
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(
+            transport=transport,
+            base_url="http://test",
+        ) as client:
+            return await client.get(path)
+
+    response = asyncio.run(request_endpoint())
+
+    assert response.status_code == 503
+    assert response.json() == {
+        "detail": "Network interface information is temporarily unavailable."
+    }
+    assert "123" not in response.text

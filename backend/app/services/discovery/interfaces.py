@@ -11,6 +11,10 @@ from app.services.discovery.subnet import SubnetValidationError, calculate_subne
 logger = logging.getLogger(__name__)
 
 
+class InterfaceEnumerationError(RuntimeError):
+    pass
+
+
 def _get_loopback_status(ip_addresses: list[str]) -> bool | None:
     if not ip_addresses:
         return None
@@ -25,8 +29,14 @@ def _get_loopback_status(ip_addresses: list[str]) -> bool | None:
 
 
 def get_network_interfaces() -> list[NetworkInterface]:
-    addresses_by_interface = psutil.net_if_addrs()
-    stats_by_interface = psutil.net_if_stats()
+    try:
+        addresses_by_interface = psutil.net_if_addrs()
+        stats_by_interface = psutil.net_if_stats()
+    except (psutil.Error, OSError) as error:
+        logger.exception("Operating-system network interface enumeration failed.")
+        raise InterfaceEnumerationError(
+            "Network interface information is unavailable."
+        ) from error
     interface_names = sorted(set(addresses_by_interface) | set(stats_by_interface))
 
     interfaces: list[NetworkInterface] = []

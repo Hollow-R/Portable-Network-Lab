@@ -63,8 +63,12 @@ def get_scan_capabilities() -> ScanCapabilitiesResponse:
         except (OSError, ImportError):
             logger.warning("Npcap installation could not be verified.", exc_info=True)
         elevated = _is_elevated(system)
-    elif system in {"Linux", "Darwin"}:
+    elif system == "Linux":
         elevated = _is_elevated(system)
+    else:
+        messages.append(
+            f"Active ARP discovery is not supported on {system or 'this platform'}."
+        )
 
     if not scapy_available:
         messages.append("Install the backend dependencies to enable Scapy.")
@@ -73,12 +77,14 @@ def get_scan_capabilities() -> ScanCapabilitiesResponse:
             "Install Npcap with WinPcap API-compatible mode enabled, then restart "
             "the backend."
         )
-    if elevated is not True:
+    if system in {"Windows", "Linux"} and elevated is not True:
         messages.append(
             "Run the backend from an elevated Administrator terminal or as root."
         )
 
-    active_available = scapy_available and not messages
+    active_available = (
+        system in {"Windows", "Linux"} and scapy_available and not messages
+    )
     cache_available, cache_message = _arp_cache_capability(system)
 
     return ScanCapabilitiesResponse(

@@ -1,7 +1,7 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { Activity, Check, CircleHelp, RefreshCw } from 'lucide-react'
 
-import { getHealth } from '../services/api'
+import { getHealth, isAbortError } from '../services/api'
 
 type ConnectionState =
   | { status: 'checking' }
@@ -9,27 +9,41 @@ type ConnectionState =
   | { status: 'offline'; message: string }
 
 export function Dashboard() {
+  const healthRequest = useRef<AbortController | null>(null)
   const [connection, setConnection] = useState<ConnectionState>({
     status: 'checking',
   })
 
   async function checkConnection() {
+    healthRequest.current?.abort()
+    const controller = new AbortController()
+    healthRequest.current = controller
     setConnection({ status: 'checking' })
 
     try {
-      await getHealth()
-      setConnection({ status: 'online' })
+      await getHealth(controller.signal)
+      if (!controller.signal.aborted) {
+        setConnection({ status: 'online' })
+      }
     } catch (error) {
+      if (controller.signal.aborted || isAbortError(error)) {
+        return
+      }
       setConnection({
         status: 'offline',
         message:
           error instanceof Error ? error.message : 'Unable to reach the API',
       })
+    } finally {
+      if (healthRequest.current === controller) {
+        healthRequest.current = null
+      }
     }
   }
 
   useEffect(() => {
     void checkConnection()
+    return () => healthRequest.current?.abort()
   }, [])
 
   return (

@@ -1,10 +1,10 @@
 import ipaddress
 import platform
 import threading
+from collections.abc import Callable
+from typing import Any, NamedTuple
 
-from scapy.all import ARP, Ether, srp
-from scapy.error import Scapy_Exception
-
+from app.core.config import settings
 from app.services.discovery.models import ArpObservation
 from app.services.discovery.targets import ScanTarget
 from app.services.discovery.validation import (
@@ -12,11 +12,37 @@ from app.services.discovery.validation import (
     is_usable_host_address,
 )
 
-ACTIVE_SCAN_TIMEOUT_SECONDS = 2
-
-
 class ActiveScanError(RuntimeError):
     pass
+
+
+class ScapyUnavailableError(ActiveScanError):
+    pass
+
+
+class _ScapyBindings(NamedTuple):
+    arp_layer: Callable[..., Any]
+    ethernet_layer: Callable[..., Any]
+    send_receive: Callable[..., Any]
+    exception_type: type[Exception]
+
+
+def _load_scapy() -> _ScapyBindings:
+    try:
+        from scapy.all import ARP, Ether, srp
+        from scapy.error import Scapy_Exception
+    except ImportError as error:
+        raise ScapyUnavailableError(
+            "Scapy is unavailable. Install the backend dependencies to enable "
+            "active ARP discovery."
+        ) from error
+
+    return _ScapyBindings(
+        arp_layer=ARP,
+        ethernet_layer=Ether,
+        send_receive=srp,
+        exception_type=Scapy_Exception,
+    )
 
 
 def discover_active_arp(
@@ -26,12 +52,14 @@ def discover_active_arp(
     if cancel_event.is_set():
         return []
 
+    scapy = _load_scapy()
     network = target.details.address.network
     try:
-        answered, _ = srp(
-            Ether(dst="ff:ff:ff:ff:ff:ff") / ARP(pdst=str(network)),
+        answered, _ = scapy.send_receive(
+            scapy.ethernet_layer(dst="ff:ff:ff:ff:ff:ff")
+            / scapy.arp_layer(pdst=str(network)),
             iface=target.interface.name,
-            timeout=ACTIVE_SCAN_TIMEOUT_SECONDS,
+            timeout=settings.arp_timeout_seconds,
             retry=0,
             verbose=False,
             stop_filter=lambda _packet: cancel_event.is_set(),
@@ -49,18 +77,18 @@ def discover_active_arp(
                 "provider and run the backend with elevated privileges."
             )
         raise ActiveScanError(message) from error
-    except (OSError, Scapy_Exception) as error:
+    except (OSError, scapy.exception_type) as error:
         raise ActiveScanError(
             "The active ARP scan failed. Verify Npcap and packet-capture "
             "permissions, then try again."
         ) from error
 
-    observations: dict[str, ArpObservation] = {}
+    observations: dict[tuple[str, str], ArpObservation] = {}
     for _, response in answered:
-        if not response.haslayer(ARP):
+        if not response.haslayer(scapy.arp_layer):
             continue
-        address = response[ARP].psrc
-        mac_address = response[ARP].hwsrc
+        address = response[scapy.arp_layer].psrc
+        mac_address = response[scapy.arp_layer].hwsrc
         try:
             parsed_address = ipaddress.IPv4Address(address)
         except ipaddress.AddressValueError:
@@ -71,10 +99,19 @@ def discover_active_arp(
             or not is_unicast_mac_address(mac_address)
         ):
             continue
-        observations[str(parsed_address)] = ArpObservation(
+        observation = ArpObservation(
             ipv4=str(parsed_address),
             mac_address=mac_address,
             discovery_method="active_arp",
         )
+        observations[(observation.ipv4, observation.mac_address.casefold())] = (
+            observation
+        )
 
-    return list(observations.values())
+    return sorted(
+        observations.values(),
+        key=lambda observation: (
+            int(ipaddress.IPv4Address(observation.ipv4)),
+            observation.mac_address.casefold(),
+        ),
+    )

@@ -1,3 +1,4 @@
+import ipaddress
 import logging
 import threading
 import uuid
@@ -5,6 +6,7 @@ from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 
+from app.core.config import settings
 from app.schemas.network import (
     DiscoveryMethod,
     NetworkDevice,
@@ -23,7 +25,14 @@ from app.services.discovery.targets import ScanTarget
 logger = logging.getLogger(__name__)
 
 _ACTIVE_STATUSES = {"queued", "scanning", "cancelling"}
-_MAX_RETAINED_SCANS = 20
+_ALLOWED_TRANSITIONS: dict[ScanStatus, set[ScanStatus]] = {
+    "queued": {"scanning", "cancelling", "cancelled", "failed"},
+    "scanning": {"cancelling", "completed", "failed", "cancelled"},
+    "cancelling": {"cancelled", "failed"},
+    "completed": set(),
+    "failed": set(),
+    "cancelled": set(),
+}
 
 
 @dataclass
@@ -46,14 +55,26 @@ class ScanAlreadyRunningError(RuntimeError):
     pass
 
 
+class ScanManagerClosedError(RuntimeError):
+    pass
+
+
 class ScanManager:
-    def __init__(self) -> None:
+    def __init__(self, retention_limit: int | None = None) -> None:
         self._lock = threading.Lock()
         self._executor = ThreadPoolExecutor(
             max_workers=1,
             thread_name_prefix="local-network-scan",
         )
+        self._retention_limit = (
+            settings.scan_job_retention
+            if retention_limit is None
+            else retention_limit
+        )
+        if self._retention_limit < 1:
+            raise ValueError("The scan retention limit must be at least one.")
         self._jobs: dict[str, _ScanJob] = {}
+        self._closed = False
 
     def start(
         self,
@@ -61,6 +82,8 @@ class ScanManager:
         method: DiscoveryMethod,
     ) -> NetworkScanResponse:
         with self._lock:
+            if self._closed:
+                raise ScanManagerClosedError("The scan manager is shutting down.")
             if any(job.status in _ACTIVE_STATUSES for job in self._jobs.values()):
                 raise ScanAlreadyRunningError(
                     "A local network scan is already running."
@@ -74,7 +97,13 @@ class ScanManager:
             )
             self._jobs[job.scan_id] = job
             self._prune_completed_jobs()
-            job.future = self._executor.submit(self._run, job)
+            try:
+                job.future = self._executor.submit(self._run, job)
+            except RuntimeError as error:
+                self._jobs.pop(job.scan_id, None)
+                raise ScanManagerClosedError(
+                    "The scan manager is shutting down."
+                ) from error
             return self._snapshot(job)
 
     def get(self, scan_id: str) -> NetworkScanResponse | None:
@@ -93,14 +122,53 @@ class ScanManager:
             job.cancel_event.set()
             if job.status == "queued" and job.future is not None:
                 if job.future.cancel():
-                    job.status = "cancelled"
+                    self._transition(job, "cancelled")
                     job.progress_message = "Scan cancelled."
                     job.completed_at = datetime.now(UTC)
                     return self._snapshot(job)
 
-            job.status = "cancelling"
-            job.progress_message = "Cancelling scan…"
+            if job.status != "cancelling":
+                self._transition(job, "cancelling")
+            job.progress_message = "Cancellation requested."
             return self._snapshot(job)
+
+    def shutdown(self) -> None:
+        with self._lock:
+            if self._closed:
+                return
+            self._closed = True
+            active_jobs = [
+                job for job in self._jobs.values() if job.status in _ACTIVE_STATUSES
+            ]
+            for job in active_jobs:
+                job.cancel_event.set()
+                if job.status == "queued" and job.future is not None:
+                    if job.future.cancel():
+                        self._transition(job, "cancelled")
+                        job.progress_message = "Scan cancelled during shutdown."
+                        job.completed_at = datetime.now(UTC)
+                        continue
+                if job.status != "cancelling":
+                    self._transition(job, "cancelling")
+                job.progress_message = "Cancelling scan during shutdown."
+
+        self._executor.shutdown(wait=True, cancel_futures=True)
+
+        with self._lock:
+            for job in active_jobs:
+                if job.status in _ACTIVE_STATUSES:
+                    self._transition(job, "cancelled")
+                    job.progress_message = "Scan cancelled during shutdown."
+                    job.completed_at = datetime.now(UTC)
+
+    def _transition(self, job: _ScanJob, status: ScanStatus) -> None:
+        if status == job.status:
+            return
+        if status not in _ALLOWED_TRANSITIONS[job.status]:
+            raise RuntimeError(
+                f"Invalid scan state transition: {job.status} -> {status}."
+            )
+        job.status = status
 
     def _prune_completed_jobs(self) -> None:
         completed_ids = [
@@ -108,7 +176,7 @@ class ScanManager:
             for scan_id, job in self._jobs.items()
             if job.status not in _ACTIVE_STATUSES
         ]
-        while len(self._jobs) > _MAX_RETAINED_SCANS:
+        while len(self._jobs) > self._retention_limit:
             if not completed_ids:
                 return
             old_id = completed_ids.pop(0)
@@ -137,71 +205,110 @@ class ScanManager:
         message: str,
     ) -> None:
         with self._lock:
-            job.progress = progress
-            job.progress_message = message
+            if job.status in _ACTIVE_STATUSES:
+                job.progress = progress
+                job.progress_message = message
+
+    def _finish_cancelled(self, job: _ScanJob) -> None:
+        with self._lock:
+            if job.status in _ACTIVE_STATUSES:
+                self._transition(job, "cancelled")
+            job.progress_message = "Scan cancelled; partial results are shown."
+            job.completed_at = datetime.now(UTC)
 
     def _run(self, job: _ScanJob) -> None:
         with self._lock:
             if job.cancel_event.is_set():
-                job.status = "cancelled"
+                self._transition(job, "cancelled")
                 job.progress_message = "Scan cancelled."
                 job.completed_at = datetime.now(UTC)
                 return
-            job.status = "scanning"
+            self._transition(job, "scanning")
             job.progress = 5
-            job.progress_message = "Preparing local network discovery…"
+            job.progress_message = "Preparing local network discovery."
 
         try:
+            if job.cancel_event.is_set():
+                self._finish_cancelled(job)
+                return
+
+            self._set_progress(job, 10, "Discovering devices; waiting for results.")
             if job.method == "active_arp":
-                self._set_progress(job, 15, "Sending ARP requests…")
                 observations = discover_active_arp(job.target, job.cancel_event)
             else:
-                self._set_progress(job, 15, "Reading the existing ARP cache…")
                 observations = discover_from_arp_cache(job.target)
 
+            if not job.cancel_event.is_set():
+                self._set_progress(job, 70, "Resolving hostnames.")
             self._add_devices(job, observations)
+
+            if job.cancel_event.is_set():
+                self._finish_cancelled(job)
+                return
+
+            self._set_progress(job, 95, "Finalizing results.")
             with self._lock:
-                job.status = (
-                    "cancelled" if job.cancel_event.is_set() else "completed"
-                )
-                job.progress = 100
-                job.progress_message = (
-                    "Scan cancelled; partial results are shown."
-                    if job.cancel_event.is_set()
-                    else "Discovery complete."
-                )
+                if job.cancel_event.is_set():
+                    self._transition(job, "cancelled")
+                    job.progress_message = (
+                        "Scan cancelled; partial results are shown."
+                    )
+                else:
+                    self._transition(job, "completed")
+                    job.progress = 100
+                    job.progress_message = "Discovery complete."
                 job.completed_at = datetime.now(UTC)
         except (ActiveScanError, ArpCacheUnavailableError) as error:
-            with self._lock:
-                job.status = "failed"
-                job.error = str(error)
-                job.progress_message = "Discovery failed."
-                job.completed_at = datetime.now(UTC)
+            self._mark_failed(job, str(error))
         except Exception:
-            logger.exception("Unexpected local network scan failure.")
-            with self._lock:
-                job.status = "failed"
-                job.error = "An unexpected error occurred during discovery."
-                job.progress_message = "Discovery failed."
-                job.completed_at = datetime.now(UTC)
+            logger.exception(
+                "Unexpected local network scan failure (scan_id=%s).",
+                job.scan_id,
+            )
+            self._mark_failed(
+                job,
+                "An unexpected error occurred during local network discovery.",
+            )
+
+    def _mark_failed(self, job: _ScanJob, message: str) -> None:
+        with self._lock:
+            if job.status in _ACTIVE_STATUSES:
+                self._transition(job, "failed")
+            job.error = message
+            job.progress_message = "Discovery failed."
+            job.completed_at = datetime.now(UTC)
 
     def _add_devices(
         self,
         job: _ScanJob,
         observations: list[ArpObservation],
     ) -> None:
+        unique_observations = {
+            (observation.ipv4, observation.mac_address.casefold()): observation
+            for observation in observations
+        }
+        ordered_observations = sorted(
+            unique_observations.values(),
+            key=lambda observation: (
+                int(ipaddress.IPv4Address(observation.ipv4)),
+                observation.mac_address.casefold(),
+            ),
+        )
         observation_time = datetime.now(UTC)
-        total = len(observations)
+        total = len(ordered_observations)
+        if total == 0:
+            self._set_progress(job, 90, "No devices were observed.")
+            return
 
-        for index, observation in enumerate(observations, start=1):
-            if job.cancel_event.is_set():
-                break
-            self._set_progress(
-                job,
-                15 + int(85 * index / max(total, 1)),
-                f"Resolving hostnames ({index}/{total})…",
-            )
-            hostname = resolve_hostname(observation.ipv4)
+        for index, observation in enumerate(ordered_observations, start=1):
+            hostname = None
+            if not job.cancel_event.is_set():
+                hostname = resolve_hostname(
+                    observation.ipv4,
+                    timeout_seconds=settings.hostname_resolution_timeout_seconds,
+                    cancel_event=job.cancel_event,
+                )
+
             timestamp_available = observation.discovery_method == "active_arp"
             with self._lock:
                 job.devices.append(
@@ -218,6 +325,13 @@ class ScanManager:
                         ),
                     )
                 )
-
-
-scan_manager = ScanManager()
+            progress = 70 + int(20 * index / max(total, 1))
+            self._set_progress(
+                job,
+                progress,
+                (
+                    f"Recording partial results ({index}/{total})."
+                    if job.cancel_event.is_set()
+                    else f"Checking hostname data ({index}/{total})."
+                ),
+            )

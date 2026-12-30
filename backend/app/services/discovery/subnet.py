@@ -1,7 +1,9 @@
 import ipaddress
 from dataclasses import dataclass
 
-MAX_USABLE_HOSTS = 256
+from app.core.config import settings
+
+MAX_USABLE_HOSTS = settings.max_scan_hosts
 
 
 class SubnetValidationError(ValueError):

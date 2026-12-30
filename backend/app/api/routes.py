@@ -1,4 +1,4 @@
-from fastapi import APIRouter, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, Request, status
 
 from app.schemas.health import HealthResponse
 from app.schemas.network import (
@@ -11,13 +11,18 @@ from app.schemas.network import (
 from app.services.discovery.capabilities import get_scan_capabilities
 from app.services.discovery.interfaces import get_network_interfaces
 from app.services.discovery.scan_manager import (
+    ScanManager,
     ScanAlreadyRunningError,
-    scan_manager,
+    ScanManagerClosedError,
 )
 from app.services.discovery.subnet import MAX_USABLE_HOSTS, SubnetValidationError
 from app.services.discovery.targets import get_network_targets, select_scan_target
 
 router = APIRouter()
+
+
+def get_scan_manager(request: Request) -> ScanManager:
+    return request.app.state.scan_manager
 
 
 @router.get("/health", response_model=HealthResponse, tags=["health"])
@@ -31,7 +36,8 @@ def get_health() -> HealthResponse:
     tags=["network"],
 )
 def list_network_interfaces() -> NetworkInterfacesResponse:
-    return NetworkInterfacesResponse(interfaces=get_network_interfaces())
+    interfaces = get_network_interfaces()
+    return NetworkInterfacesResponse(interfaces=interfaces)
 
 
 @router.get(
@@ -40,10 +46,8 @@ def list_network_interfaces() -> NetworkInterfacesResponse:
     tags=["network"],
 )
 def list_network_targets() -> NetworkTargetsResponse:
-    return NetworkTargetsResponse(
-        targets=get_network_targets(),
-        host_limit=MAX_USABLE_HOSTS,
-    )
+    targets = get_network_targets()
+    return NetworkTargetsResponse(targets=targets, host_limit=MAX_USABLE_HOSTS)
 
 
 @router.get(
@@ -61,7 +65,10 @@ def get_discovery_capabilities() -> ScanCapabilitiesResponse:
     status_code=status.HTTP_202_ACCEPTED,
     tags=["network"],
 )
-def start_network_scan(request: NetworkScanRequest) -> NetworkScanResponse:
+def start_network_scan(
+    request: NetworkScanRequest,
+    manager: ScanManager = Depends(get_scan_manager),
+) -> NetworkScanResponse:
     if not request.confirmed:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
@@ -95,11 +102,16 @@ def start_network_scan(request: NetworkScanRequest) -> NetworkScanResponse:
         )
 
     try:
-        return scan_manager.start(target, request.method)
+        return manager.start(target, request.method)
     except ScanAlreadyRunningError as error:
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
             detail=str(error),
+        ) from error
+    except ScanManagerClosedError as error:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="The scan service is shutting down.",
         ) from error
 
 
@@ -108,8 +120,11 @@ def start_network_scan(request: NetworkScanRequest) -> NetworkScanResponse:
     response_model=NetworkScanResponse,
     tags=["network"],
 )
-def get_network_scan(scan_id: str) -> NetworkScanResponse:
-    scan = scan_manager.get(scan_id)
+def get_network_scan(
+    scan_id: str,
+    manager: ScanManager = Depends(get_scan_manager),
+) -> NetworkScanResponse:
+    scan = manager.get(scan_id)
     if scan is None:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
@@ -123,8 +138,11 @@ def get_network_scan(scan_id: str) -> NetworkScanResponse:
     response_model=NetworkScanResponse,
     tags=["network"],
 )
-def cancel_network_scan(scan_id: str) -> NetworkScanResponse:
-    scan = scan_manager.cancel(scan_id)
+def cancel_network_scan(
+    scan_id: str,
+    manager: ScanManager = Depends(get_scan_manager),
+) -> NetworkScanResponse:
+    scan = manager.cancel(scan_id)
     if scan is None:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,

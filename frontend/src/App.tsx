@@ -14,6 +14,7 @@ import {
 
 import { Dashboard } from './pages/Dashboard'
 import { NetworkDiscovery } from './pages/NetworkDiscovery'
+import { ScanSessionProvider } from './contexts/ScanSessionContext'
 
 type PageId =
   | 'dashboard'
@@ -43,6 +44,14 @@ const navigationItems: NavigationItem[] = [
 const pageLabels = new Map(navigationItems.map(({ id, label }) => [id, label]))
 
 export default function App() {
+  return (
+    <ScanSessionProvider>
+      <ApplicationShell />
+    </ScanSessionProvider>
+  )
+}
+
+function ApplicationShell() {
   const [activePage, setActivePage] = useState<PageId>('dashboard')
 
   return (
